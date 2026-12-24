@@ -473,8 +473,22 @@ void flash_fwd_vision_d72(Flash_fwd_params p) {
     p.d = p.d_value = 72;
     p.q_row_stride = p.k_row_stride = p.v_row_stride = p.o_row_stride = 1152;
     p.q_head_stride = p.k_head_stride = p.v_head_stride = p.o_head_stride = 72;
-    flash::compute_attn_16x64_prefetch<Traits, false, false, false, false,
-                                       false, false, false, false>(p);
+    // Traverse all 16 heads of a row tile before advancing to the next
+    // tile. Keep separate offsets for Q and KV with different ragged lengths.
+    const int batch = blockIdx.z;
+    const int head = blockIdx.x % 16;
+    const int tile = blockIdx.x / 16;
+    p.leftpad_k = nullptr;
+    p.seqused_k = nullptr;
+    p.block_table = nullptr;
+    p.is_seqlens_k_cumulative = true;
+    const flash::BlockInfo<true> info(p, batch);
+    using index_t = typename Traits::index_t;
+    const index_t q = info.q_offset(p.q_batch_stride, p.q_row_stride, batch);
+    const index_t k = info.k_offset(p.k_batch_stride, p.k_row_stride, batch);
+    flash::compute_attn_1rowblock_16x64_dim96_prefetch<
+        Traits, false, false, false, false, false, false, false, false>(
+            p, batch, head, tile, q, k, k, q, info);
 #endif
 }
 
@@ -484,8 +498,8 @@ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
     if constexpr (!Is_causal && std::is_same_v<T, hytlass::bfloat16_t>) {
         if (use_gfx936_vision_d72(params)) {
             using Traits = Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 128, 64, 4, T, 3>;
-            const dim3 grid((params.seqlen_q + Traits::kBlockM - 1) / Traits::kBlockM,
-                            params.h, params.b);
+            const int tiles = (params.seqlen_q + Traits::kBlockM - 1) / Traits::kBlockM;
+            const dim3 grid(tiles * params.h, 1, params.b);
             flash_fwd_vision_d72<Traits><<<grid, Traits::kNThreads, Traits::kSmemSize, stream>>>(params);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;

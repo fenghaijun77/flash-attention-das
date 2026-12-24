@@ -57,3 +57,23 @@ def test_vision_d72(monkeypatch, lengths, heads, width, step, causal):
         graph.replay()
         monkeypatch.setenv(FLAG, "0")
         assert torch.equal(out, forward())
+
+
+def test_vision_d72_independent_offsets(monkeypatch):
+    """Equal maximum lengths need not imply identical Q and KV offsets."""
+    if not torch.cuda.is_available() or not getattr(
+        torch.cuda.get_device_properties(0), "gcnArchName", ""
+    ).startswith("gfx936"):
+        pytest.skip("requires gfx936")
+    from flash_attn.flash_attn_interface import flash_attn_varlen_func
+
+    gen = torch.Generator(device="cuda").manual_seed(72)
+    q, k, v = torch.randn(
+        (3, 641, 16, 72), generator=gen, device="cuda", dtype=torch.bfloat16
+    ).unbind()
+    cq = torch.tensor([0, 129, 384, 641], device="cuda", dtype=torch.int32)
+    ck = torch.tensor([0, 257, 386, 641], device="cuda", dtype=torch.int32)
+    monkeypatch.setenv(FLAG, "0")
+    ref = flash_attn_varlen_func(q, k, v, cq, ck, 257, 257)
+    monkeypatch.setenv(FLAG, "1")
+    assert torch.equal(flash_attn_varlen_func(q, k, v, cq, ck, 257, 257), ref)
